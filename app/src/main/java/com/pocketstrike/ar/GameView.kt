@@ -13,7 +13,9 @@ import android.graphics.Typeface
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
+import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -34,7 +36,8 @@ import kotlin.random.Random
 class GameView(
     ctx: Context,
     private val ori: Orientation,
-    private val sfx: Sfx
+    private val sfx: Sfx,
+    private val cfg: GameConfig = GameConfig()
 ) : View(ctx) {
 
     enum class State { PLAYING, PAUSED, OVER }
@@ -49,6 +52,13 @@ class GameView(
         /** Horizontal field of view of the rear camera preview, in degrees. Tweak per device if targets "swim". */
         const val HFOV_DEG = 66f
         const val ENEMY_HEIGHT_M = 1.6f
+        const val PLAYER_HEIGHT_M = 1.7f
+        /** Hue angle (degrees, camera Cb/Cr plane) of each player colour: red, blue, green, yellow. */
+        val COLOR_HUES = floatArrayOf(108.7f, 350.6f, 232f, 170.6f)
+        val COLOR_RGB = intArrayOf(0xFFFF4B3E.toInt(), 0xFF3D8BFF.toInt(), 0xFF3DDC6A.toInt(), 0xFFFFD93D.toInt())
+        val COLOR_NAMES = arrayOf("RED", "BLUE", "GREEN", "YELLOW")
+        /** Player-vs-player damage is scaled down so duels last a few seconds. */
+        const val PVP_DAMAGE_SCALE = 0.45f
         const val PLAYER_MAX_HP = 100f
         private const val D2R = 0.017453292f
     }
@@ -144,6 +154,24 @@ class GameView(
     private var overSince = 0L
     private var last = SystemClock.uptimeMillis()
 
+    // multiplayer (free-for-all against friends through the laptop server)
+    private val mp = cfg.multiplayer
+    var net: NetClient? = null
+    private var connected = false
+    private var myId = -1
+    private var myColor = 0
+    private var phase = "waiting"
+    private var myReady = false
+    private val players = ArrayList<PlayerInfo>()
+    private val seen = ArrayList<Seen>()
+    private var lastFrame: DetFrame? = null
+    private var lastDetAt = 0L
+    private var countdown = 0
+    private var countdownT = 0f
+    private var endTitle = ""
+    private var endLine = ""
+    private var endWin = false
+
     // touch
     private var firing = false
     private var fireId = -1
@@ -168,6 +196,8 @@ class GameView(
     private var adsY = 0f
     private var pauseX = 0f
     private var pauseY = 0f
+    private var readyX = 0f
+    private var readyY = 0f
 
     // overlay buttons: rect + action id (1 resume, 2 restart, 3 quit)
     private val ovRects = ArrayList<RectF>()
@@ -199,7 +229,8 @@ class GameView(
 
     init {
         setBackgroundColor(Color.TRANSPARENT)
-        showBanner("SWEEP THE ROOM - SHOOT THE TOY SOLDIERS", 4f)
+        if (mp) showBanner("CONNECTING TO SERVER...", 3f)
+        else showBanner("SWEEP THE ROOM - SHOOT THE TOY SOLDIERS", 4f)
     }
 
     // ---------------------------------------------------------------- public API
@@ -291,6 +322,8 @@ class GameView(
         swapY = reloadY - rSmall * 2 - 12 * dp
         adsX = iL + m + rSmall + 10 * dp
         adsY = h - iB - m - rSmall - 6 * dp
+        readyX = adsX
+        readyY = adsY - rSmall * 2 - 12 * dp
         pauseX = iL + m + 20 * dp
         pauseY = iT + m + 20 * dp
     }
@@ -363,6 +396,7 @@ class GameView(
         last = now
         if (width > 0 && height > 0) {
             projectAll()
+            if (mp) refreshSeen()
             if (state == State.PLAYING) update(max(dt, 0.001f))
             render(c)
         }
@@ -400,6 +434,7 @@ class GameView(
         hurt = max(0f, hurt - dt * 1.6f)
         hitMark = max(0f, hitMark - dt)
         if (bannerT > 0f) bannerT -= dt
+        if (countdownT > 0f) countdownT -= dt
         adsT += ((if (ads) 1f else 0f) - adsT) * min(1f, dt * 10f)
         zoom += (zoomTarget - zoom) * min(1f, dt * 10f)
 
@@ -417,6 +452,7 @@ class GameView(
         }
         if (firing && weapon.auto) tryFire()
 
+        if (!mp) {
         // --- waves
         var alive = 0
         for (e in enemies) if (!e.dead) alive++
@@ -460,6 +496,7 @@ class GameView(
             }
         }
         enemies.removeAll { it.dead && it.deathT > 1f }
+        }
 
         // --- ammo crates on the floor
         val total = weapon.mag + weapon.reserve
@@ -496,10 +533,10 @@ class GameView(
         popups.removeAll { it.t > 1f }
 
         // --- player
-        if (elapsed - lastDamageAt > 5f && hp < PLAYER_MAX_HP) {
+        if (!mp && elapsed - lastDamageAt > 5f && hp < PLAYER_MAX_HP) {
             hp = min(PLAYER_MAX_HP, hp + 4f * dt)
         }
-        if (hp <= 0f) gameOver()
+        if (!mp && hp <= 0f) gameOver()
     }
 
     private fun startWave() {
@@ -574,7 +611,8 @@ class GameView(
 
     private fun toggleAds() {
         ads = !ads
-        zoomTarget = if (ads) 1.6f else 1f
+        // multiplayer: stronger zoom so faces 10 m away are big enough for the detector
+        zoomTarget = if (ads) (if (mp) 2.5f else 1.6f) else 1f
         onZoom?.invoke(zoomTarget)
     }
 
@@ -615,7 +653,12 @@ class GameView(
         flash = 0.06f
         sfx.shot(wp === rifle)
         sfx.haptic(if (wp === rifle) 12 else 20)
-        hitscan(wp)
+        if (mp) {
+            hitscanOpp(wp)
+            net?.send(JSONObject().put("t", "shot"))
+        } else {
+            hitscan(wp)
+        }
     }
 
     private fun hitscan(wp: Weapon) {
@@ -669,6 +712,197 @@ class GameView(
         }
     }
 
+    // ---------------------------------------------------------------- multiplayer
+
+    private class PlayerInfo(val id: Int, val name: String, val color: Int, val hp: Int, val ready: Boolean)
+
+    /** A person the camera sees: face box in screen pixels, and which player we think it is (-1 = unknown). */
+    private class Seen(val l: Float, val t: Float, val r: Float, val b: Float, val pid: Int)
+
+    private fun myColorRgb(): Int = COLOR_RGB[myColor.coerceIn(0, 3)]
+
+    private fun playerById(id: Int): PlayerInfo? {
+        for (p in players) if (p.id == id) return p
+        return null
+    }
+
+    private fun toggleReady() {
+        if (state != State.PLAYING || phase != "waiting" || !connected) return
+        myReady = !myReady
+        net?.send(JSONObject().put("t", "ready").put("on", myReady))
+        sfx.pickup()
+    }
+
+    /** Called (main thread) every time the camera analysis finds people. */
+    fun onDetections(frame: DetFrame) {
+        lastFrame = frame
+        lastDetAt = SystemClock.uptimeMillis()
+    }
+
+    private fun hueDiff(a: Float, b: Float): Float {
+        var d = abs(a - b) % 360f
+        if (d > 180f) d = 360f - d
+        return d
+    }
+
+    /** Which opponent wears the colour seen under this face? */
+    private fun identify(d: Det): Int {
+        if (d.chroma < 14f) return -1
+        var best = -1
+        var bestDiff = 50f
+        for (p in players) {
+            if (p.id == myId) continue
+            val diff = hueDiff(d.hue, COLOR_HUES[p.color.coerceIn(0, 3)])
+            if (diff < bestDiff) {
+                bestDiff = diff
+                best = p.id
+            }
+        }
+        return best
+    }
+
+    /** Convert the latest camera detections to screen pixels (the preview is centre-cropped to fill the screen). */
+    private fun refreshSeen() {
+        seen.clear()
+        val fr = lastFrame ?: return
+        if (SystemClock.uptimeMillis() - lastDetAt > 500L) return
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val scale = max(w / fr.w, h / fr.h)
+        for (d in fr.dets) {
+            val l = w / 2f + (d.l - 0.5f) * fr.w * scale
+            val t = h / 2f + (d.t - 0.5f) * fr.h * scale
+            val r = w / 2f + (d.r - 0.5f) * fr.w * scale
+            val b = h / 2f + (d.b - 0.5f) * fr.h * scale
+            seen.add(Seen(l, t, r, b, identify(d)))
+        }
+    }
+
+    private fun hitscanOpp(wp: Weapon) {
+        if (phase != "playing") return
+        val cx = width / 2f
+        val cy = height / 2f
+        var target: Seen? = null
+        var head = false
+        var bestSize = 0f
+        for (s in seen) {
+            if (s.pid < 0) continue
+            val fw = s.r - s.l
+            val fh = s.b - s.t
+            val mx = (s.l + s.r) / 2f
+            val headHit = cx >= s.l - fw * 0.3f && cx <= s.r + fw * 0.3f &&
+                cy >= s.t - fh * 0.3f && cy <= s.b + fh * 0.15f
+            val bodyHit = abs(cx - mx) <= fw * 1.5f && cy >= s.b - fh * 0.1f && cy <= s.b + fh * 5.0f
+            if ((headHit || bodyHit) && fw > bestSize) {
+                bestSize = fw
+                target = s
+                head = headHit
+            }
+        }
+        val s = target ?: return
+        val dmg = wp.damage * PVP_DAMAGE_SCALE * (if (head) 2f else 1f)
+        net?.send(JSONObject().put("t", "hit").put("victim", s.pid).put("dmg", dmg.toInt()).put("head", head))
+        hitMark = 0.14f
+        hitKill = false
+        popups.add(
+            Popup(
+                if (head) "HEADSHOT" else "HIT", (s.l + s.r) / 2f, s.t - 8f * dp,
+                if (head) 0xFFFF8A65.toInt() else Color.WHITE, if (head) 16f else 14f
+            )
+        )
+        sfx.hit()
+    }
+
+    fun onNetOpen() {
+        connected = true
+        net?.send(JSONObject().put("t", "join").put("name", cfg.name))
+    }
+
+    fun onNetClosed(reason: String) {
+        connected = false
+        if (state == State.OVER) return // expected: we were killed, or the match ended
+        endMatch("DISCONNECTED", reason, false)
+    }
+
+    fun onNetMessage(m: JSONObject) {
+        when (m.optString("t")) {
+            "welcome" -> {
+                myId = m.optInt("id", -1)
+                myColor = m.optInt("color", 0)
+            }
+            "full" -> endMatch("CAN'T JOIN", "The server is full (4 players) or a match is already running.", false)
+            "state" -> applyState(m)
+            "countdown" -> {
+                countdown = m.optInt("n")
+                countdownT = 1f
+                sfx.wave()
+            }
+            "go" -> {
+                countdown = 0
+                showBanner("FIGHT!", 2f)
+                sfx.wave()
+            }
+            "shot" -> sfx.enemyShot()
+            "hurt" -> {
+                hp = m.optInt("hp").toFloat()
+                hurt = 1f
+                sfx.hurt()
+                sfx.haptic(60)
+            }
+            "kill" -> {
+                showBanner(m.optString("killer").uppercase() + " ELIMINATED " + m.optString("victim").uppercase(), 3f)
+                sfx.kill()
+            }
+            "left" -> showBanner(m.optString("name").uppercase() + " LEFT THE GAME", 3f)
+            "dead" -> endMatch(
+                "YOU WERE KILLED",
+                m.optString("by") + " got you. You have been removed from the server.",
+                false
+            )
+            "win" -> endMatch(
+                "YOU WIN!",
+                if (m.optString("reason") == "left") "Everyone else left the server."
+                else "You took down " + m.optString("victim") + ". Last one standing!",
+                true
+            )
+        }
+    }
+
+    private fun applyState(m: JSONObject) {
+        phase = m.optString("phase", "waiting")
+        players.clear()
+        val arr = m.optJSONArray("players")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val p = arr.getJSONObject(i)
+                val info = PlayerInfo(
+                    p.optInt("id"), p.optString("name", "Player"), p.optInt("color"),
+                    p.optInt("hp"), p.optBoolean("ready")
+                )
+                players.add(info)
+                if (info.id == myId) {
+                    hp = info.hp.toFloat()
+                    myReady = info.ready
+                    myColor = info.color
+                }
+            }
+        }
+    }
+
+    private fun endMatch(title: String, line: String, win: Boolean) {
+        endTitle = title
+        endLine = line
+        endWin = win
+        state = State.OVER
+        overSince = SystemClock.uptimeMillis()
+        firing = false
+        fireId = -1
+        dragId = -1
+        if (ads) toggleAds()
+        if (win) sfx.pickup() else sfx.hurt()
+    }
+
+    // ---------------------------------------------------------------- touch
     // ---------------------------------------------------------------- touch
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -711,8 +945,9 @@ class GameView(
             hit(fireX, fireY, rFire, x, y) -> startFire(id)
             hit(reloadX, reloadY, rSmall, x, y) -> startReload()
             hit(swapX, swapY, rSmall, x, y) -> switchWeapon()
+            mp && phase == "waiting" && hit(readyX, readyY, rSmall, x, y) -> toggleReady()
             hit(adsX, adsY, rSmall, x, y) -> toggleAds()
-            ori.hasSensor -> startFire(id) // tap anywhere to shoot
+            ori.hasSensor || mp -> startFire(id) // tap anywhere to shoot
             else -> {
                 dragId = id
                 lastTx = x
@@ -812,6 +1047,7 @@ class GameView(
         for (cr in crates) if (cr.visible) drawCrate(c, cr)
         if (enemies.size > 1) enemies.sortByDescending { it.dist }
         for (e in enemies) if (e.visible) drawEnemy(c, e)
+        drawDetections(c)
 
         drawOffscreenArrows(c)
         drawGun(c)
@@ -833,6 +1069,7 @@ class GameView(
         }
 
         drawHud(c)
+        drawCountdown(c)
 
         ovRects.clear()
         ovIds.clear()
@@ -1113,12 +1350,17 @@ class GameView(
         c.drawRect(pauseX + 2f * dp, pauseY - 6f * dp, pauseX + 5f * dp, pauseY + 6f * dp, f(white))
         text(c, mmss(), pauseX + 28f * dp, pauseY + 5f * dp, 15f, 0xDDFFFFFF.toInt())
         text(c, "$score", pauseX - 16f * dp, pauseY + 42f * dp, 22f, white)
-        text(c, "WAVE ${max(wave, 1)}", pauseX - 16f * dp, pauseY + 58f * dp, 11f, 0xAAFFFFFF.toInt())
+        if (mp) {
+            drawScoreboard(c, pauseX - 16f * dp, pauseY + 58f * dp)
+            c.drawCircle(pauseX + 92f * dp, pauseY, 6f * dp, f(myColorRgb()))
+        } else {
+            text(c, "WAVE ${max(wave, 1)}", pauseX - 16f * dp, pauseY + 58f * dp, 11f, 0xAAFFFFFF.toInt())
+        }
 
         // --- left: health bar
         val barX = iL + 14f * dp
-        val barTop = pauseY + 76f * dp
-        val barBot = adsY - rSmall - 22f * dp
+        val barTop = pauseY + (if (mp) 122f else 76f) * dp
+        val barBot = (if (mp) readyY else adsY) - rSmall - 22f * dp
         if (barBot - barTop > 40f * dp) {
             val frac = (hp / PLAYER_MAX_HP).coerceIn(0f, 1f)
             c.drawRoundRect(barX, barTop, barX + 5f * dp, barBot, 2f * dp, 2f * dp, f(0x44FFFFFF))
@@ -1136,6 +1378,15 @@ class GameView(
         c.drawLine(adsX + s * 0.6f, adsY, adsX + s * 1.5f, adsY, strokeP(white, 1.6f * dp))
         c.drawLine(adsX, adsY - s * 1.5f, adsX, adsY - s * 0.6f, strokeP(white, 1.6f * dp))
         c.drawLine(adsX, adsY + s * 0.6f, adsX, adsY + s * 1.5f, strokeP(white, 1.6f * dp))
+
+        if (mp && phase == "waiting") {
+            circleBtn(c, readyX, readyY, rSmall, myReady)
+            if (!myReady && players.size >= 2) {
+                c.drawCircle(readyX, readyY, rSmall + 4f * dp + 3f * dp * sin(elapsed * 6f), strokeP(0xAA3DDCFF.toInt(), 2f * dp))
+            }
+            text(c, "READY", readyX, readyY + 4f * dp, 11f,
+                if (myReady) 0xFF7BE05A.toInt() else 0xFF3DDCFF.toInt(), Paint.Align.CENTER)
+        }
 
         // --- right: ammo + mag bar
         val wp = weapon
@@ -1164,7 +1415,10 @@ class GameView(
         // --- top-center: banner + prompts
         var y = iT + 10f * dp
         if (bannerT > 0f) y = pill(c, bannerText, w / 2f, y)
-        if (state == State.PLAYING) {
+        if (mp && state == State.PLAYING) {
+            y = mpPrompts(c, y)
+            if (weapon.mag + weapon.reserve <= weapon.magSize) pill(c, "SCAN THE FLOOR FOR AMMO", w / 2f, y)
+        } else if (state == State.PLAYING) {
             if (weapon.mag + weapon.reserve <= weapon.magSize) y = pill(c, "SCAN THE FLOOR FOR AMMO", w / 2f, y)
             var alive = 0
             var seen = 0
@@ -1207,6 +1461,92 @@ class GameView(
         c.drawPath(path, f(Color.WHITE))
     }
 
+    // ----- multiplayer drawing
+
+    private fun mpPrompts(c: Canvas, y0: Float): Float {
+        val cx = width / 2f
+        var y = y0
+        when {
+            !connected -> y = pill(c, "CONNECTING TO SERVER...", cx, y)
+            players.size < 2 -> y = pill(c, "WAITING FOR PLAYERS (${players.size}/4)", cx, y)
+            phase == "waiting" && !myReady -> y = pill(c, "EVERYONE HERE? TAP READY", cx, y)
+            phase == "waiting" -> y = pill(c, "WAITING FOR EVERYONE TO TAP READY", cx, y)
+        }
+        if (phase == "waiting" && connected) {
+            val cn = COLOR_NAMES[myColor.coerceIn(0, 3)]
+            y = pill(c, "YOUR COLOUR: $cn - WEAR SOMETHING $cn", cx, y)
+            y = pill(c, "FAR AWAY? TAP THE AIM BUTTON TO ZOOM IN (BEST FOR 6-10 M)", cx, y)
+        }
+        return y
+    }
+
+    private fun drawDetections(c: Canvas) {
+        if (!mp) return
+        for (s in seen) {
+            val pl = playerById(s.pid)
+            val col = if (pl != null) COLOR_RGB[pl.color.coerceIn(0, 3)] else 0xAAB0B0B0.toInt()
+            val fw = s.r - s.l
+            val fh = s.b - s.t
+            val mx = (s.l + s.r) / 2f
+            val l = mx - fw * 1.5f
+            val r = mx + fw * 1.5f
+            val t = s.t - fh * 0.2f
+            val b = s.b + fh * 5.0f
+            val len = min(r - l, b - t) * 0.12f
+            val p = strokeP(col, 2.5f * dp)
+            c.drawLine(l, t, l + len, t, p)
+            c.drawLine(l, t, l, t + len, p)
+            c.drawLine(r, t, r - len, t, p)
+            c.drawLine(r, t, r, t + len, p)
+            c.drawLine(l, b, l + len, b, p)
+            c.drawLine(l, b, l, b - len, p)
+            c.drawLine(r, b, r - len, b, p)
+            c.drawLine(r, b, r, b - len, p)
+            c.drawRect(s.l, s.t, s.r, s.b, strokeP(col, 1.5f * dp)) // head zone
+
+            val label = if (pl != null) pl.name.uppercase() else "?"
+            if (pl != null) {
+                val bw = max(r - l, 60f * dp)
+                val by = t - 14f * dp
+                c.drawRect(mx - bw / 2f, by, mx + bw / 2f, by + 5f * dp, f(0x88000000.toInt()))
+                c.drawRect(mx - bw / 2f, by, mx - bw / 2f + bw * (pl.hp / 100f).coerceIn(0f, 1f), by + 5f * dp, f(col))
+                text(c, label, mx, by - 4f * dp, 12f, Color.WHITE, Paint.Align.CENTER)
+            } else {
+                text(c, label, mx, t - 6f * dp, 12f, 0xCCFFFFFF.toInt(), Paint.Align.CENTER)
+            }
+        }
+    }
+
+    private fun drawScoreboard(c: Canvas, x: Float, y: Float) {
+        var yy = y
+        for (p in players) {
+            if (p.id == myId) continue
+            val col = COLOR_RGB[p.color.coerceIn(0, 3)]
+            c.drawCircle(x + 4f * dp, yy - 4f * dp, 3.5f * dp, f(col))
+            val tag = if (phase == "waiting" && p.ready) " READY" else if (phase == "waiting") "" else " ${p.hp}"
+            text(c, p.name.uppercase() + tag, x + 12f * dp, yy, 11f, Color.WHITE)
+            yy += 14f * dp
+        }
+    }
+
+    private fun drawCountdown(c: Canvas) {
+        if (!mp || countdown <= 0 || countdownT <= 0f) return
+        drawAlpha = countdownT.coerceIn(0f, 1f)
+        text(c, "$countdown", width / 2f, height * 0.5f + 30f * dp, 90f, Color.WHITE, Paint.Align.CENTER)
+        drawAlpha = 1f
+    }
+
+    private fun drawMpOver(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        c.drawRect(0f, 0f, w, h, f(if (endWin) 0xBB052A10.toInt() else 0xBB300000.toInt()))
+        text(c, endTitle, w / 2f, h * 0.34f, 38f,
+            if (endWin) 0xFF7BE05A.toInt() else 0xFFFF5A4A.toInt(), Paint.Align.CENTER)
+        text(c, endLine, w / 2f, h * 0.46f, 14f, Color.WHITE, Paint.Align.CENTER)
+        overlayButton(c, "BACK TO MENU", 3, w / 2f, h * 0.64f, 200f * dp)
+    }
+
+    // ----- overlays
     // ----- overlays
 
     private fun overlayButton(c: Canvas, label: String, id: Int, cx: Float, cy: Float, bw: Float) {
@@ -1228,12 +1568,21 @@ class GameView(
         val bw = 140f * dp
         val gap = 14f * dp
         val cy = h * 0.62f
-        overlayButton(c, "RESUME", 1, w / 2f - bw - gap, cy, bw)
-        overlayButton(c, "RESTART", 2, w / 2f, cy, bw)
-        overlayButton(c, "QUIT", 3, w / 2f + bw + gap, cy, bw)
+        if (mp) {
+            overlayButton(c, "RESUME", 1, w / 2f - bw / 2f - gap / 2f, cy, bw)
+            overlayButton(c, "LEAVE GAME", 3, w / 2f + bw / 2f + gap / 2f, cy, bw)
+        } else {
+            overlayButton(c, "RESUME", 1, w / 2f - bw - gap, cy, bw)
+            overlayButton(c, "RESTART", 2, w / 2f, cy, bw)
+            overlayButton(c, "MENU", 3, w / 2f + bw + gap, cy, bw)
+        }
     }
 
     private fun drawGameOver(c: Canvas) {
+        if (mp) {
+            drawMpOver(c)
+            return
+        }
         val w = width.toFloat()
         val h = height.toFloat()
         c.drawRect(0f, 0f, w, h, f(0xBB300000.toInt()))
@@ -1245,6 +1594,12 @@ class GameView(
         val gap = 14f * dp
         val cy = h * 0.66f
         overlayButton(c, "PLAY AGAIN", 2, w / 2f - bw / 2f - gap / 2f, cy, bw)
-        overlayButton(c, "QUIT", 3, w / 2f + bw / 2f + gap / 2f, cy, bw)
+        overlayButton(c, "MENU", 3, w / 2f + bw / 2f + gap / 2f, cy, bw)
     }
 }
+
+/** Chosen in the start menu. Solo = toy soldiers; multiplayer = duel against a friend via the laptop server. */
+data class GameConfig(
+    val multiplayer: Boolean = false,
+    val name: String = "Player"
+)

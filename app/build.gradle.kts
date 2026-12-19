@@ -38,4 +38,7 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$camerax")
     implementation("androidx.camera:camera-lifecycle:$camerax")
     implementation("androidx.camera:camera-view:$camerax")
+
+    // On-device face detection (model is bundled in the app, works offline)
+    implementation("com.google.mlkit:face-detection:16.1.6")
 }
